@@ -1,0 +1,1645 @@
+# ============================================================
+# EVENTSPHERE - PROFESSIONAL LIGHT THEME APPLICATION
+# AI EVENT DISCOVERY, MANAGEMENT & SMART NETWORKING
+# Google Colab - Run this complete code in ONE cell
+# ============================================================
+
+%pip install -q "gradio>=5,<7" scikit-learn pillow pytesseract
+
+import gradio as gr
+import pandas as pd
+import sqlite3
+import hashlib
+import secrets
+import re
+import shutil
+import numpy as np
+from datetime import datetime
+from PIL import Image
+import pytesseract
+
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+
+# ============================================================
+# 1. DATABASE
+# ============================================================
+
+DB_PATH = "/content/eventsphere.db"
+
+def db():
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def initialize_db():
+    conn = db()
+
+    conn.execute("""
+    CREATE TABLE IF NOT EXISTS users(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        email TEXT UNIQUE NOT NULL,
+        password TEXT NOT NULL,
+        interests TEXT DEFAULT '',
+        city TEXT DEFAULT '',
+        bio TEXT DEFAULT ''
+    )
+    """)
+
+    conn.execute("""
+    CREATE TABLE IF NOT EXISTS registrations(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
+        event_name TEXT,
+        registered_at TEXT,
+        UNIQUE(user_id,event_name)
+    )
+    """)
+
+    conn.commit()
+    conn.close()
+
+initialize_db()
+
+def hash_password(password):
+    salt = secrets.token_hex(16)
+    hashed = hashlib.pbkdf2_hmac(
+        "sha256", password.encode(), salt.encode(), 150000
+    ).hex()
+    return salt + "$" + hashed
+
+def verify_password(password, stored):
+    try:
+        salt, old_hash = stored.split("$")
+        new_hash = hashlib.pbkdf2_hmac(
+            "sha256", password.encode(), salt.encode(), 150000
+        ).hex()
+        return secrets.compare_digest(new_hash, old_hash)
+    except Exception:
+        return False
+
+def get_user(user_id):
+    if not user_id:
+        return None
+
+    conn = db()
+    user = conn.execute(
+        "SELECT * FROM users WHERE id=?", (user_id,)
+    ).fetchone()
+    conn.close()
+
+    return dict(user) if user else None
+
+# ============================================================
+# 2. EVENT DATA
+# ============================================================
+
+events = pd.DataFrame([
+    ["AI & Machine Learning Workshop","Technology","Ahmedabad",
+     "2027-01-15","Silver Oak University",120,4.8,
+     "Artificial intelligence machine learning Python deep learning neural networks"],
+
+    ["Python Coding Bootcamp","Technology","Mumbai",
+     "2027-01-20","Tech Hub Mumbai",85,4.5,
+     "Python programming coding software development practical projects"],
+
+    ["Web Development Seminar","Technology","Ahmedabad",
+     "2027-01-25","Ahmedabad Convention Centre",150,4.6,
+     "HTML CSS JavaScript frontend backend website development"],
+
+    ["Data Science Conference","Education","Delhi",
+     "2027-02-05","Delhi Expo Centre",200,4.9,
+     "Data science analytics artificial intelligence statistics visualization"],
+
+    ["Music and Cultural Festival","Entertainment","Mumbai",
+     "2027-02-10","City Ground",300,4.3,
+     "Music dance performances cultural activities entertainment festival"],
+
+    ["Startup Networking Event","Business","Bangalore",
+     "2027-02-15","Innovation Centre",95,4.7,
+     "Startup business entrepreneurship networking innovation investment"],
+
+    ["Digital Marketing Masterclass","Business","Ahmedabad",
+     "2027-02-20","Business Studio",75,4.6,
+     "Digital marketing branding SEO social media business strategy"],
+
+    ["UI UX Design Workshop","Design","Pune",
+     "2027-03-01","Design Lab",60,4.8,
+     "UI UX design creative graphics user interface user experience"],
+
+    ["Cyber Security Workshop","Technology","Ahmedabad",
+     "2027-03-10","IT Innovation Centre",110,4.7,
+     "Cyber security ethical hacking network security information technology"],
+
+    ["Photography Exhibition","Entertainment","Vadodara",
+     "2027-03-15","Art Gallery",90,4.5,
+     "Photography camera creativity art exhibition visual storytelling"],
+
+    ["Business Analytics Summit","Business","Gandhinagar",
+     "2027-03-20","Convention Hall",140,4.8,
+     "Business analytics data analysis statistics dashboards decision making"],
+
+    ["Cloud Computing Workshop","Technology","Surat",
+     "2027-03-25","Tech Academy",100,4.6,
+     "Cloud computing AWS Azure servers deployment technology"]
+], columns=[
+    "Event","Category","City","Date","Venue",
+    "Registrations","Rating","Description"
+])
+
+# ============================================================
+# 3. AUTHENTICATION
+# ============================================================
+
+def signup(name,email,password,interests,city):
+    name = str(name or "").strip()
+    email = str(email or "").strip().lower()
+    password = str(password or "")
+
+    if not name or not email or not password:
+        return "Please fill all required fields."
+
+    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$",email):
+        return "Enter a valid email address."
+
+    if len(password) < 6:
+        return "Password must have at least 6 characters."
+
+    conn = db()
+
+    try:
+        conn.execute("""
+        INSERT INTO users(name,email,password,interests,city,bio)
+        VALUES(?,?,?,?,?,?)
+        """,(
+            name,email,hash_password(password),
+            str(interests or ""),str(city or ""),
+            "Welcome to EventSphere!"
+        ))
+        conn.commit()
+        return "Account created successfully. Please login."
+
+    except sqlite3.IntegrityError:
+        return "Email already registered."
+
+    finally:
+        conn.close()
+
+def login(email,password):
+    conn = db()
+    user = conn.execute(
+        "SELECT * FROM users WHERE email=?",
+        (str(email or "").strip().lower(),)
+    ).fetchone()
+    conn.close()
+
+    if not user or not verify_password(str(password or ""),user["password"]):
+        return None,"Invalid email or password."
+
+    return user["id"],"Login successful!"
+
+# ============================================================
+# 4. AI EVENT RECOMMENDATIONS
+# ============================================================
+
+def recommend_events(user_id):
+    user = get_user(user_id)
+
+    columns = [
+        "Event","Category","City","Date","Venue",
+        "Registrations","Rating","Match Score"
+    ]
+
+    if not user:
+        return pd.DataFrame(columns=columns)
+
+    interests = str(user.get("interests") or "").strip()
+    user_city = str(user.get("city") or "").strip().lower()
+
+    result = events.copy()
+
+    if not interests:
+        result["Match Score"] = (
+            result["Rating"] * 15 +
+            result["Registrations"].rank(pct=True) * 15
+        ).round(1)
+
+    else:
+        descriptions = (
+            result["Event"].fillna("") + " " +
+            result["Category"].fillna("") + " " +
+            result["Description"].fillna("")
+        ).tolist()
+
+        try:
+            vectorizer = TfidfVectorizer(
+                stop_words="english",
+                ngram_range=(1,2),
+                sublinear_tf=True
+            )
+
+            matrix = vectorizer.fit_transform(
+                descriptions + [interests]
+            )
+
+            similarity = cosine_similarity(
+                matrix[-1],matrix[:-1]
+            ).flatten()
+
+        except ValueError:
+            similarity = np.zeros(len(result))
+
+        interest_words = set(
+            re.findall(r"[a-zA-Z0-9+#]+",interests.lower())
+        )
+
+        keyword_scores = []
+
+        for _,event in result.iterrows():
+            combined = (
+                event["Event"] + " " +
+                event["Category"] + " " +
+                event["Description"]
+            ).lower()
+
+            event_words = set(
+                re.findall(r"[a-zA-Z0-9+#]+",combined)
+            )
+
+            common = interest_words.intersection(event_words)
+
+            keyword_scores.append(
+                len(common)/max(len(interest_words),1)
+            )
+
+        city_scores = np.array([
+            1 if user_city and str(city).lower() == user_city else 0
+            for city in result["City"]
+        ])
+
+        popularity = result["Registrations"].rank(pct=True).to_numpy()
+        ratings = result["Rating"].to_numpy()/5
+
+        scores = (
+            similarity*65 +
+            np.array(keyword_scores)*20 +
+            city_scores*5 +
+            popularity*5 +
+            ratings*5
+        )
+
+        result["Match Score"] = np.round(scores,1)
+
+    result = result.sort_values(
+        "Match Score",ascending=False
+    )
+
+    return result.drop(
+        columns=["Description"]
+    ).reset_index(drop=True)
+
+# ============================================================
+# 5. PROFILE
+# ============================================================
+
+def update_profile(user_id,name,interests,city,bio):
+    if not user_id:
+        return "Please login first."
+
+    if not str(name or "").strip():
+        return "Name cannot be empty."
+
+    conn = db()
+    conn.execute("""
+    UPDATE users
+    SET name=?,interests=?,city=?,bio=?
+    WHERE id=?
+    """,(
+        name.strip(),str(interests or "").strip(),
+        str(city or ""),str(bio or ""),user_id
+    ))
+    conn.commit()
+    conn.close()
+
+    return "Profile updated successfully!"
+
+# ============================================================
+# 6. EVENT REGISTRATION
+# ============================================================
+
+def get_registrations(user_id):
+    columns = ["Event","Registered At","Status"]
+
+    if not user_id:
+        return pd.DataFrame(columns=columns)
+
+    conn = db()
+    rows = conn.execute("""
+    SELECT event_name,registered_at
+    FROM registrations
+    WHERE user_id=?
+    ORDER BY id DESC
+    """,(user_id,)).fetchall()
+    conn.close()
+
+    return pd.DataFrame([
+        {
+            "Event":r["event_name"],
+            "Registered At":r["registered_at"],
+            "Status":"Registered"
+        }
+        for r in rows
+    ],columns=columns)
+
+def register_event(user_id,event_name):
+    if not user_id:
+        return "Please login first.",get_registrations(None)
+
+    if not event_name:
+        return "Select an event.",get_registrations(user_id)
+
+    conn = db()
+
+    try:
+        conn.execute("""
+        INSERT INTO registrations(user_id,event_name,registered_at)
+        VALUES(?,?,?)
+        """,(
+            user_id,event_name,
+            datetime.now().strftime("%Y-%m-%d %H:%M")
+        ))
+        conn.commit()
+        message = "Successfully registered!"
+
+    except sqlite3.IntegrityError:
+        message = "You are already registered."
+
+    conn.close()
+
+    return message,get_registrations(user_id)
+
+def cancel_registration(user_id,event_name):
+    if not user_id or not event_name:
+        return "Select a registered event.",get_registrations(user_id)
+
+    conn = db()
+    cur = conn.execute("""
+    DELETE FROM registrations
+    WHERE user_id=? AND event_name=?
+    """,(user_id,event_name))
+    conn.commit()
+    deleted = cur.rowcount
+    conn.close()
+
+    message = (
+        "Registration cancelled."
+        if deleted else "Registration not found."
+    )
+
+    return message,get_registrations(user_id)
+
+# ============================================================
+# 7. EVENT SEARCH
+# ============================================================
+
+def search_events(keyword,city,category):
+    result = events.copy()
+    keyword = str(keyword or "").strip().lower()
+
+    if keyword:
+        mask = (
+            result["Event"].str.lower().str.contains(
+                re.escape(keyword),na=False
+            ) |
+            result["Description"].str.lower().str.contains(
+                re.escape(keyword),na=False
+            )
+        )
+        result = result[mask]
+
+    if city != "All Cities":
+        result = result[result["City"]==city]
+
+    if category != "All Categories":
+        result = result[result["Category"]==category]
+
+    return result.drop(
+        columns=["Description"]
+    ).reset_index(drop=True)
+
+# ============================================================
+# 8. TEXT ANALYSIS
+# ============================================================
+
+def analyze_text(text):
+    if not str(text or "").strip():
+        return "Please enter an event description."
+
+    categories = {
+        "Technology":["AI","Python","coding","machine learning",
+                      "software","programming","cyber security"],
+        "Business":["business","startup","marketing",
+                    "entrepreneur","networking","finance"],
+        "Entertainment":["music","dance","festival",
+                         "concert","cultural"],
+        "Education":["workshop","seminar","learning",
+                     "training","education","course"],
+        "Design":["design","creative","graphics","UI","UX"]
+    }
+
+    text = str(text).lower()
+
+    scores = {
+        category:sum(
+            len(re.findall(
+                r"\b"+re.escape(word.lower())+r"\b",text
+            ))
+            for word in words
+        )
+        for category,words in categories.items()
+    }
+
+    best = max(scores,key=scores.get)
+
+    if scores[best] == 0:
+        best = "Not identified"
+
+    return (
+        f"Predicted Category: {best}\n\n"
+        "Category Scores:\n" +
+        "\n".join(f"{k}: {v}" for k,v in scores.items()) +
+        "\n\nMethod: Keyword-based classification."
+    )
+
+# ============================================================
+# 9. POSTER OCR
+# ============================================================
+
+def poster_ocr(file):
+    if not file:
+        return "Please upload a poster."
+
+    if not shutil.which("tesseract"):
+        return "Tesseract OCR is not installed. In Colab, run !apt-get -qq install -y tesseract-ocr in a separate cell, then rerun this app."
+
+    try:
+        image = Image.open(file).convert("RGB")
+        result = pytesseract.image_to_string(image)
+        return result if result.strip() else "No readable text found."
+
+    except Exception as e:
+        return f"OCR error: {e}"
+
+def poster_analyze(file):
+    text = poster_ocr(file)
+
+    if text.startswith(("Please","Tesseract","OCR error")):
+        return text
+
+    return "POSTER ANALYSIS\n\n" + analyze_text(text)
+
+# ============================================================
+# 10. SMART NETWORKING
+# ============================================================
+
+def networking(user_id):
+    if not user_id:
+        return pd.DataFrame({"Message":["Please login first."]})
+
+    current_user = get_user(user_id)
+
+    if not current_user:
+        return pd.DataFrame({"Message":["User profile not found."]})
+
+    my_interests = str(
+        current_user.get("interests") or ""
+    ).strip()
+
+    if not my_interests:
+        return pd.DataFrame({
+            "Message":["Add your interests in Edit Profile to find connections."]
+        })
+
+    conn = db()
+    people = conn.execute("""
+        SELECT id,name,interests,city
+        FROM users
+        WHERE id != ?
+    """,(user_id,)).fetchall()
+    conn.close()
+
+    if not people:
+        return pd.DataFrame({
+            "Message":["No other users found. Create another account to test networking."]
+        })
+
+    def clean_interests(value):
+        value = str(value or "").lower()
+        value = re.sub(r"[^a-z0-9+# ]"," ",value)
+        return " ".join(value.split())
+
+    my_text = clean_interests(my_interests)
+    other_texts = [
+        clean_interests(person["interests"])
+        for person in people
+    ]
+
+    documents = [my_text] + other_texts
+
+    try:
+        vectorizer = TfidfVectorizer(
+            stop_words="english",
+            ngram_range=(1,2),
+            token_pattern=r"(?u)\b[a-zA-Z][a-zA-Z0-9+#]*\b"
+        )
+
+        matrix = vectorizer.fit_transform(documents)
+        tfidf_scores = cosine_similarity(
+            matrix[0:1],matrix[1:]
+        ).flatten()
+
+    except ValueError:
+        tfidf_scores = np.zeros(len(people))
+
+    my_words = set(my_text.split())
+    results = []
+
+    for person,tfidf_score,other_text in zip(
+        people,tfidf_scores,other_texts
+    ):
+        other_words = set(other_text.split())
+        common = sorted(my_words.intersection(other_words))
+        union = my_words.union(other_words)
+
+        keyword_score = len(common)/len(union) if union else 0
+
+        final_score = (
+            float(tfidf_score)*70 +
+            keyword_score*30
+        )
+
+        results.append({
+            "Name":person["name"],
+            "Interests":person["interests"] or "Not added",
+            "City":person["city"] or "Not added",
+            "Common Interests":", ".join(common) or "No exact match",
+            "Similarity":round(final_score,1)
+        })
+
+    return pd.DataFrame(results).sort_values(
+        "Similarity",ascending=False
+    ).reset_index(drop=True)
+
+# ============================================================
+# 11. PREDICTIONS
+# ============================================================
+
+def registration_prediction(match,distance,rating,popularity):
+    score = (
+        float(match)*35 +
+        max(0,1-float(distance)/50)*15 +
+        float(rating)/5*25 +
+        min(float(popularity)/500,1)*25
+    )
+
+    return (
+        f"Estimated Registration Score: {round(score,1)}/100\n\n"
+        "This is a rule-based indicative score, not a trained ML prediction."
+    )
+
+def attendance_prediction(event_name):
+    row = events[events["Event"]==event_name]
+
+    if row.empty:
+        return "Select an event."
+
+    registered = int(row.iloc[0]["Registrations"])
+
+    return (
+        f"Event: {event_name}\n"
+        f"Registrations: {registered}\n"
+        f"Estimated Attendance: {round(registered*0.85)}\n"
+        "Assumed turnout: 85%"
+    )
+
+# ============================================================
+# 12. PROFESSIONAL LIGHT THEME DESIGN
+# ============================================================
+
+CSS = """
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+
+.gradio-container {
+    max-width: 1800px !important;
+    background: #f3f6fc !important;
+    font-family: 'Inter', Arial, sans-serif !important;
+}
+
+body {
+    background: #f3f6fc !important;
+}
+
+#hero {
+    background: linear-gradient(115deg,#142b61 0%,#315bdc 58%,#7255e8 100%);
+    color: white !important;
+    padding: 34px 38px;
+    border-radius: 22px;
+    margin-bottom: 22px;
+    box-shadow: 0 12px 30px rgba(49,91,220,.16);
+}
+
+#hero h1 {
+    color: white !important;
+    font-size: 38px !important;
+    font-weight: 800 !important;
+    margin-bottom: 8px;
+}
+
+#hero p {
+    color: #e4edff !important;
+    font-size: 16px !important;
+}
+
+#hero .hero-subtitle {
+    font-size: 23px !important;
+    font-weight: 700;
+    color: white !important;
+}
+
+#sidebar {
+    background: #ffffff !important;
+    border: 1px solid #e2e8f0 !important;
+    border-radius: 20px !important;
+    padding: 20px !important;
+    box-shadow: 0 5px 20px rgba(15,23,42,.045);
+}
+
+#mainpanel {
+    background: transparent !important;
+    border: none !important;
+    padding: 8px 12px !important;
+}
+
+#profilecard {
+    background: #eff5ff !important;
+    border: 1px solid #d9e6ff !important;
+    border-radius: 15px !important;
+    padding: 14px !important;
+    margin-bottom: 15px;
+}
+
+#statcard {
+    background: white !important;
+    border: 1px solid #e2e8f0 !important;
+    border-radius: 17px !important;
+    padding: 20px !important;
+    min-height: 125px;
+    box-shadow: 0 5px 16px rgba(15,23,42,.045);
+}
+
+#statcard h3 {
+    color: #53627c !important;
+    font-size: 15px !important;
+}
+
+#statcard p {
+    color: #172b55 !important;
+    font-size: 30px !important;
+    font-weight: 800 !important;
+}
+
+#feature-card {
+    background: white;
+    border: 1px solid #e0e7f3;
+    border-radius: 17px;
+    padding: 17px;
+    min-height: 145px;
+    box-shadow: 0 5px 15px rgba(15,23,42,.04);
+}
+
+#feature-card h3 {
+    color: #1c315a;
+    font-size: 18px;
+}
+
+#feature-card p {
+    color: #64748b;
+    line-height: 1.6;
+}
+
+#loginbox {
+    max-width: 560px;
+    margin: 35px auto;
+    padding: 30px;
+    background: white;
+    border-radius: 22px;
+    border: 1px solid #e2e8f0;
+    box-shadow: 0 15px 40px rgba(30,64,120,.09);
+}
+
+#sidebar button {
+    border-radius: 11px !important;
+}
+
+#sidebar label {
+    font-weight: 600 !important;
+}
+
+button.primary {
+    background: linear-gradient(110deg,#315bdc,#7055e8) !important;
+    border: none !important;
+    color: white !important;
+}
+
+button.primary:hover {
+    filter: brightness(1.06);
+}
+
+input, textarea, select {
+    border-radius: 10px !important;
+}
+
+.block, .form {
+    border-radius: 14px !important;
+}
+
+table {
+    font-size: 14px !important;
+}
+
+#page-heading {
+    color: #182c52;
+    font-size: 27px;
+    font-weight: 800;
+    margin-bottom: 8px;
+}
+
+#section-heading {
+    color: #1e3155;
+    font-size: 19px;
+    font-weight: 700;
+    margin-top: 12px;
+}
+
+footer {
+    display: none !important;
+}
+"""
+
+# ============================================================
+# 13. HTML DASHBOARD CONTENT
+# ============================================================
+
+featured_html = """
+<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:15px;">
+
+<div style="background:white;border:1px solid #dce6f5;border-radius:16px;overflow:hidden;">
+<div style="height:115px;background:linear-gradient(130deg,#123b79,#4388e8);display:flex;align-items:center;justify-content:center;font-size:52px;">🤖</div>
+<div style="padding:14px;">
+<span style="background:#e9f1ff;color:#2455b8;padding:4px 9px;border-radius:20px;font-size:11px;font-weight:700;">TECHNOLOGY</span>
+<h3 style="font-size:16px;color:#1b2c4a;margin:10px 0 6px;">AI & Machine Learning Workshop</h3>
+<p style="font-size:13px;color:#64748b;margin:4px 0;">📅 Jan 15, 2027</p>
+<p style="font-size:13px;color:#64748b;margin:4px 0;">📍 Ahmedabad</p>
+<p style="font-size:13px;color:#d18a00;">⭐ 4.8</p>
+</div></div>
+
+<div style="background:white;border:1px solid #dce6f5;border-radius:16px;overflow:hidden;">
+<div style="height:115px;background:linear-gradient(130deg,#0f766e,#39b9a7);display:flex;align-items:center;justify-content:center;font-size:52px;">🤝</div>
+<div style="padding:14px;">
+<span style="background:#e6f8f3;color:#0b806b;padding:4px 9px;border-radius:20px;font-size:11px;font-weight:700;">BUSINESS</span>
+<h3 style="font-size:16px;color:#1b2c4a;margin:10px 0 6px;">Startup Networking Event</h3>
+<p style="font-size:13px;color:#64748b;margin:4px 0;">📅 Feb 15, 2027</p>
+<p style="font-size:13px;color:#64748b;margin:4px 0;">📍 Bangalore</p>
+<p style="font-size:13px;color:#d18a00;">⭐ 4.7</p>
+</div></div>
+
+<div style="background:white;border:1px solid #dce6f5;border-radius:16px;overflow:hidden;">
+<div style="height:115px;background:linear-gradient(130deg,#4338ca,#8b5cf6);display:flex;align-items:center;justify-content:center;font-size:52px;">📊</div>
+<div style="padding:14px;">
+<span style="background:#f0eaff;color:#7044c4;padding:4px 9px;border-radius:20px;font-size:11px;font-weight:700;">EDUCATION</span>
+<h3 style="font-size:16px;color:#1b2c4a;margin:10px 0 6px;">Data Science Conference</h3>
+<p style="font-size:13px;color:#64748b;margin:4px 0;">📅 Feb 05, 2027</p>
+<p style="font-size:13px;color:#64748b;margin:4px 0;">📍 Delhi</p>
+<p style="font-size:13px;color:#d18a00;">⭐ 4.9</p>
+</div></div>
+</div>
+"""
+
+# ============================================================
+# 14. GRADIO APPLICATION
+# ============================================================
+
+with gr.Blocks(
+    title="EventSphere | Event Discovery & Networking",
+    theme=gr.themes.Soft(
+        primary_hue="blue",
+        secondary_hue="indigo",
+        neutral_hue="slate",
+        radius_size="lg",
+        text_size="lg"
+    ),
+    css=CSS
+) as app:
+
+    session = gr.State(None)
+
+    # --------------------------------------------------------
+    # LOGIN / SIGNUP SCREEN
+    # --------------------------------------------------------
+
+    with gr.Column(visible=True) as auth_screen:
+
+        gr.HTML("""
+        <div id="hero" style="text-align:center;">
+            <div style="font-size:42px;">🎟️</div>
+            <h1>EventSphere</h1>
+            <p class="hero-subtitle">Discover. Participate. Connect. Manage.</p>
+            <p>Your intelligent event community starts here.</p>
+        </div>
+        """)
+
+        with gr.Column(elem_id="loginbox"):
+
+            gr.Markdown("# Welcome to EventSphere")
+            gr.Markdown("Sign in to discover events and connect with people.")
+
+            with gr.Group(visible=True) as login_panel:
+                login_email = gr.Textbox(label="Email",placeholder="Enter your email")
+                login_password = gr.Textbox(
+                    label="Password",type="password",
+                    placeholder="Enter your password"
+                )
+                login_btn = gr.Button(
+                    "Login →",variant="primary",size="lg"
+                )
+                login_message = gr.Markdown("")
+                show_signup = gr.Button("Create New Account")
+
+            with gr.Group(visible=False) as signup_panel:
+                gr.Markdown("### Create Your Account")
+                signup_name = gr.Textbox(label="Full Name")
+                signup_email = gr.Textbox(label="Email")
+                signup_password = gr.Textbox(
+                    label="Password",type="password"
+                )
+                signup_interests = gr.Textbox(
+                    label="Your Interests",
+                    placeholder="Python, AI, Business, Music..."
+                )
+                signup_city = gr.Dropdown(
+                    ["Ahmedabad","Gandhinagar","Vadodara",
+                     "Surat","Mumbai","Delhi","Other"],
+                    value="Ahmedabad",label="City"
+                )
+                signup_btn = gr.Button(
+                    "Create Account",variant="primary",size="lg"
+                )
+                signup_message = gr.Markdown("")
+                show_login = gr.Button("Back to Login")
+
+    # --------------------------------------------------------
+    # MAIN APPLICATION
+    # --------------------------------------------------------
+
+    with gr.Column(visible=False) as main_app:
+
+        # Top banner
+        gr.HTML("""
+        <div id="hero">
+            <div style="font-size:14px;letter-spacing:2px;font-weight:700;color:#dce8ff;">
+                YOUR EVENT COMMUNITY
+            </div>
+            <h1>Welcome to EventSphere!</h1>
+            <p class="hero-subtitle">Discover. Participate. Connect. Manage.</p>
+            <p>Explore meaningful experiences, meet new people and make every event count.</p>
+        </div>
+        """)
+
+        with gr.Row(equal_height=False):
+
+            # ------------------------------------------------
+            # SIDEBAR
+            # ------------------------------------------------
+
+            with gr.Column(
+                scale=1,min_width=235,elem_id="sidebar"
+            ):
+
+                gr.Markdown("# ✦ EventSphere")
+                gr.Markdown("*Discover • Participate • Connect*")
+
+                with gr.Group(elem_id="profilecard"):
+                    gr.Markdown("### 👤 My Profile")
+                    side_name = gr.Markdown("Guest")
+                    side_email = gr.Markdown("")
+                    side_city = gr.Markdown("")
+
+                gr.Markdown("### MAIN MENU")
+
+                navigation = gr.Radio(
+                    [
+                        "🏠 Dashboard",
+                        "🔍 Discover Events",
+                        "📅 My Registrations",
+                        "🤖 AI Predictions",
+                        "📝 Text Analysis",
+                        "🖼️ Poster Analysis",
+                        "🤝 Smart Networking",
+                        "👤 Edit Profile",
+                        "⚙️ Settings"
+                    ],
+                    value="🏠 Dashboard",
+                    label="Navigate"
+                )
+
+                logout_btn = gr.Button(
+                    "↪ Logout",variant="stop",size="lg"
+                )
+
+                gr.HTML("""
+                <div style="margin-top:20px;padding:18px;border-radius:15px;
+                background:linear-gradient(135deg,#eaf1ff,#f3edff);
+                border:1px solid #dce5fa;text-align:center;">
+                <div style="font-size:27px;">🌟</div>
+                <b style="color:#24417b;">Join Our Event Community</b>
+                <p style="font-size:12px;color:#64748b;">
+                Connect with like-minded people and grow together.
+                </p>
+                </div>
+                """)
+
+            # ------------------------------------------------
+            # MAIN CONTENT
+            # ------------------------------------------------
+
+            with gr.Column(scale=4,elem_id="mainpanel"):
+
+                # DASHBOARD
+                with gr.Column(visible=True) as dashboard_page:
+
+                    dashboard_heading = gr.Markdown(
+                        "## Welcome to EventSphere!"
+                    )
+
+                    gr.Markdown(
+                        "Your personal overview of events, registrations and activities."
+                    )
+
+                    with gr.Row():
+
+                        with gr.Column(elem_id="statcard"):
+                            gr.Markdown("### 📅 Total Events")
+                            total_events = gr.Markdown("## 12")
+
+                        with gr.Column(elem_id="statcard"):
+                            gr.Markdown("### 👥 Registrations")
+                            total_registrations = gr.Markdown("## 1,520")
+
+                        with gr.Column(elem_id="statcard"):
+                            gr.Markdown("### 🌆 Cities")
+                            total_cities = gr.Markdown("## 8")
+
+                        with gr.Column(elem_id="statcard"):
+                            gr.Markdown("### ⭐ My Events")
+                            my_events_count = gr.Markdown("## 0")
+
+                    gr.Markdown("## ✨ Featured Events")
+                    gr.HTML(featured_html)
+
+                    with gr.Row():
+
+                        with gr.Column(elem_id="feature-card"):
+                            gr.Markdown("### 🤖 Your Personalized Insights")
+                            gr.Markdown(
+                                "Recommendations are generated using your profile interests and event information."
+                            )
+                            gr.Markdown(
+                                "**Tip:** Add more interests in Edit Profile to improve recommendations."
+                            )
+
+                        with gr.Column(elem_id="feature-card"):
+                            gr.Markdown("### ⚡ Quick Actions")
+                            gr.Markdown(
+                                "Use the sidebar to quickly access:\n\n"
+                                "- Discover Events\n"
+                                "- Find Connections\n"
+                                "- View Registrations\n"
+                                "- Get AI Predictions"
+                            )
+
+                    gr.Markdown("## 📊 Event Overview")
+
+                    with gr.Row():
+                        with gr.Column(elem_id="feature-card"):
+                            gr.Markdown("### Events by Category")
+                            category_chart = gr.BarPlot(
+                                value=events["Category"].value_counts().rename_axis(
+                                    "Category"
+                                ).reset_index(name="Events"),
+                                x="Category",y="Events",
+                                title="Number of Events",
+                                height=260
+                            )
+
+                        with gr.Column(elem_id="feature-card"):
+                            gr.Markdown("### Events by City")
+                            city_chart = gr.BarPlot(
+                                value=events["City"].value_counts().rename_axis(
+                                    "City"
+                                ).reset_index(name="Events"),
+                                x="City",y="Events",
+                                title="Events Across Cities",
+                                height=260
+                            )
+
+                # DISCOVER EVENTS
+                with gr.Column(visible=False) as discover_page:
+
+                    gr.Markdown("## 🔍 Discover Events")
+                    gr.Markdown(
+                        "Explore events, search by category and find experiences that match your interests."
+                    )
+
+                    with gr.Row():
+                        search_input = gr.Textbox(
+                            label="Search Events",
+                            placeholder="Search Python, AI, music..."
+                        )
+                        city_filter = gr.Dropdown(
+                            ["All Cities"]+sorted(events.City.unique()),
+                            value="All Cities",label="City"
+                        )
+                        category_filter = gr.Dropdown(
+                            ["All Categories"]+sorted(events.Category.unique()),
+                            value="All Categories",label="Category"
+                        )
+
+                    search_btn = gr.Button(
+                        "Search Events",variant="primary",size="lg"
+                    )
+
+                    search_result = gr.Dataframe(
+                        value=events.drop(columns=["Description"]),
+                        interactive=False,
+                        wrap=True,
+                        label="Available Events"
+                    )
+
+                    gr.Markdown("## 🎫 Register for an Event")
+
+                    with gr.Row():
+                        register_choice = gr.Dropdown(
+                            events.Event.tolist(),
+                            label="Select Event"
+                        )
+                        register_btn = gr.Button(
+                            "Register Now",variant="primary",size="lg"
+                        )
+
+                    register_message = gr.Markdown("")
+
+                    gr.Markdown("## ✨ AI Recommendations")
+                    gr.Markdown(
+                        "Personalized recommendations based on your interests, location and event details."
+                    )
+
+                    recommendation_btn = gr.Button(
+                        "Refresh AI Recommendations",
+                        variant="primary"
+                    )
+
+                    recommendation_table = gr.Dataframe(
+                        interactive=False,wrap=True,
+                        label="Recommended Events"
+                    )
+
+                # MY REGISTRATIONS
+                with gr.Column(visible=False) as registrations_page:
+
+                    gr.Markdown("## 📅 My Registrations")
+                    gr.Markdown(
+                        "Manage the events you have registered for."
+                    )
+
+                    my_registration_table = gr.Dataframe(
+                        interactive=False,
+                        label="Your Registered Events"
+                    )
+
+                    cancel_choice = gr.Dropdown(
+                        events.Event.tolist(),
+                        label="Select Event to Cancel"
+                    )
+
+                    cancel_btn = gr.Button(
+                        "Cancel Registration",variant="stop"
+                    )
+                    cancel_message = gr.Markdown("")
+
+                # AI PREDICTIONS
+                with gr.Column(visible=False) as predictions_page:
+
+                    gr.Markdown("## 🤖 AI Predictions")
+                    gr.Markdown(
+                        "Explore indicative registration and attendance estimates."
+                    )
+
+                    with gr.Group():
+                        gr.Markdown("### Registration Prediction")
+
+                        match = gr.Dropdown(
+                            [0,1],value=1,label="Interest Match"
+                        )
+                        distance = gr.Slider(
+                            1,50,value=10,label="Distance (KM)"
+                        )
+                        rating = gr.Slider(
+                            1,5,value=4.5,label="Event Rating"
+                        )
+                        popularity = gr.Slider(
+                            10,500,value=150,label="Popularity"
+                        )
+
+                        prediction_btn = gr.Button(
+                            "Predict Registration",
+                            variant="primary"
+                        )
+                        prediction_output = gr.Textbox(
+                            lines=4,label="Prediction Result"
+                        )
+
+                    with gr.Group():
+                        gr.Markdown("### Attendance Forecast")
+
+                        attendance_event = gr.Dropdown(
+                            events.Event.tolist(),label="Select Event"
+                        )
+                        attendance_btn = gr.Button(
+                            "Forecast Attendance",variant="primary"
+                        )
+                        attendance_output = gr.Textbox(
+                            lines=4,label="Attendance Result"
+                        )
+
+                # TEXT ANALYSIS
+                with gr.Column(visible=False) as text_page:
+
+                    gr.Markdown("## 📝 Text Analysis")
+                    gr.Markdown(
+                        "Enter an event description to identify its likely category."
+                    )
+
+                    description_input = gr.Textbox(
+                        lines=7,
+                        label="Event Description",
+                        placeholder="Enter event details here..."
+                    )
+
+                    text_btn = gr.Button(
+                        "Analyze Text",variant="primary",size="lg"
+                    )
+
+                    text_output = gr.Textbox(
+                        lines=8,label="Analysis Result"
+                    )
+
+                # POSTER ANALYSIS
+                with gr.Column(visible=False) as poster_page:
+
+                    gr.Markdown("## 🖼️ Poster Analysis")
+                    gr.Markdown(
+                        "Upload an event poster to extract its text and identify its category."
+                    )
+
+                    poster_file = gr.File(
+                        file_types=[".png",".jpg",".jpeg"],
+                        type="filepath",
+                        label="Upload Event Poster"
+                    )
+
+                    with gr.Row():
+                        poster_ocr_btn = gr.Button(
+                            "Extract Poster Text",variant="primary"
+                        )
+                        poster_analysis_btn = gr.Button(
+                            "Analyze Poster",variant="secondary"
+                        )
+
+                    poster_text = gr.Textbox(
+                        lines=8,label="Extracted Text"
+                    )
+
+                    poster_result = gr.Textbox(
+                        lines=8,label="Poster Analysis"
+                    )
+
+                # SMART NETWORKING
+                with gr.Column(visible=False) as networking_page:
+
+                    gr.Markdown("## 🤝 Smart Networking")
+                    gr.Markdown(
+                        "Discover people who share similar interests and connect with your community."
+                    )
+
+                    gr.HTML("""
+                    <div style="background:linear-gradient(110deg,#eaf2ff,#f2edff);
+                    border:1px solid #dce5fa;border-radius:15px;padding:18px;margin:10px 0;">
+                    <h3 style="color:#24417b;margin-top:0;">🌐 Find Your Community</h3>
+                    <p style="color:#526581;">
+                    EventSphere compares profile interests to find people with similar topics and hobbies.
+                    </p>
+                    </div>
+                    """)
+
+                    network_btn = gr.Button(
+                        "Find My Connections",
+                        variant="primary",size="lg"
+                    )
+
+                    network_result = gr.Dataframe(
+                        interactive=False,
+                        wrap=True,
+                        label="People with Similar Interests"
+                    )
+
+                # EDIT PROFILE
+                with gr.Column(visible=False) as profile_page:
+
+                    gr.Markdown("## 👤 Edit Profile")
+                    gr.Markdown(
+                        "Keep your profile information and interests up to date."
+                    )
+
+                    profile_name = gr.Textbox(label="Full Name")
+                    profile_email = gr.Textbox(
+                        label="Email",interactive=False
+                    )
+                    profile_interests = gr.Textbox(
+                        label="Interests",
+                        placeholder="Python, AI, Machine Learning..."
+                    )
+                    profile_city = gr.Dropdown(
+                        ["Ahmedabad","Gandhinagar","Vadodara",
+                         "Surat","Mumbai","Delhi","Other"],
+                        label="City"
+                    )
+                    profile_bio = gr.Textbox(
+                        label="About Me",lines=4
+                    )
+
+                    save_profile_btn = gr.Button(
+                        "Save Profile",variant="primary",size="lg"
+                    )
+                    profile_message = gr.Markdown("")
+
+                # SETTINGS
+                with gr.Column(visible=False) as settings_page:
+
+                    gr.Markdown("## ⚙️ Settings")
+                    gr.Markdown(
+                        "Manage your account password."
+                    )
+
+                    old_password = gr.Textbox(
+                        label="Current Password",type="password"
+                    )
+                    new_password = gr.Textbox(
+                        label="New Password",type="password"
+                    )
+
+                    change_password_btn = gr.Button(
+                        "Change Password",variant="primary"
+                    )
+                    settings_message = gr.Markdown("")
+
+    # ========================================================
+    # 15. NAVIGATION
+    # ========================================================
+
+    page_names = [
+        "🏠 Dashboard","🔍 Discover Events",
+        "📅 My Registrations","🤖 AI Predictions",
+        "📝 Text Analysis","🖼️ Poster Analysis",
+        "🤝 Smart Networking","👤 Edit Profile","⚙️ Settings"
+    ]
+
+    pages = [
+        dashboard_page,discover_page,registrations_page,
+        predictions_page,text_page,poster_page,
+        networking_page,profile_page,settings_page
+    ]
+
+    def navigate(choice):
+        return [
+            gr.update(visible=(choice==name))
+            for name in page_names
+        ]
+
+    navigation.change(
+        navigate,inputs=navigation,outputs=pages
+    )
+
+    # ========================================================
+    # 16. SIGNUP / LOGIN
+    # ========================================================
+
+    show_signup.click(
+        lambda:(
+            gr.update(visible=False),
+            gr.update(visible=True)
+        ),
+        outputs=[login_panel,signup_panel]
+    )
+
+    show_login.click(
+        lambda:(
+            gr.update(visible=True),
+            gr.update(visible=False)
+        ),
+        outputs=[login_panel,signup_panel]
+    )
+
+    signup_btn.click(
+        signup,
+        inputs=[
+            signup_name,signup_email,signup_password,
+            signup_interests,signup_city
+        ],
+        outputs=signup_message
+    )
+
+    def login_action(email,password):
+        user_id,message = login(email,password)
+
+        if not user_id:
+            return (
+                None,
+                gr.update(visible=True),
+                gr.update(visible=False),
+                message,
+                "Guest","","",
+                "## Welcome!",
+                "","","","","",
+                "12","1520","8","0",
+                pd.DataFrame(),
+                recommend_events(None),
+                pd.DataFrame(),
+                gr.update(value="🏠 Dashboard")
+            )
+
+        user = get_user(user_id)
+        registrations = get_registrations(user_id)
+
+        return (
+            user_id,
+            gr.update(visible=False),
+            gr.update(visible=True),
+            message,
+            f"**{user['name']}**",
+            user["email"],
+            f"📍 {user['city']}",
+            f"## Welcome back, {user['name']}!",
+            user["name"],
+            user["email"],
+            user["interests"],
+            gr.update(value=user["city"]),
+            user["bio"],
+            str(len(events)),
+            str(events.Registrations.sum()),
+            str(events.City.nunique()),
+            str(len(registrations)),
+            registrations,
+            recommend_events(user_id),
+            networking(user_id),
+            gr.update(value="🏠 Dashboard")
+        )
+
+    login_btn.click(
+        login_action,
+        inputs=[login_email,login_password],
+        outputs=[
+            session,auth_screen,main_app,login_message,
+            side_name,side_email,side_city,dashboard_heading,
+            profile_name,profile_email,profile_interests,
+            profile_city,profile_bio,
+            total_events,total_registrations,total_cities,
+            my_events_count,my_registration_table,
+            recommendation_table,network_result,navigation
+        ]
+    )
+
+    # ========================================================
+    # 17. LOGOUT
+    # ========================================================
+
+    def logout_action():
+        return (
+            None,
+            gr.update(visible=True),
+            gr.update(visible=False),
+            "","",
+            gr.update(value="🏠 Dashboard")
+        )
+
+    logout_btn.click(
+        logout_action,
+        outputs=[
+            session,auth_screen,main_app,
+            login_email,login_password,navigation
+        ]
+    )
+
+    # ========================================================
+    # 18. SEARCH EVENTS
+    # ========================================================
+
+    search_btn.click(
+        search_events,
+        inputs=[search_input,city_filter,category_filter],
+        outputs=search_result
+    )
+
+    # ========================================================
+    # 19. AI RECOMMENDATIONS
+    # ========================================================
+
+    def refresh_recommendations(user_id):
+        result = recommend_events(user_id)
+
+        if result.empty:
+            return pd.DataFrame({
+                "Message":[
+                    "No recommendations available. Add interests to your profile."
+                ]
+            })
+
+        return result
+
+    recommendation_btn.click(
+        refresh_recommendations,
+        inputs=session,
+        outputs=recommendation_table
+    )
+
+    # ========================================================
+    # 20. REGISTRATION
+    # ========================================================
+
+    def register_and_refresh(user_id,event_name):
+        message,table = register_event(user_id,event_name)
+        count = len(get_registrations(user_id))
+        return message,table,str(count)
+
+    register_btn.click(
+        register_and_refresh,
+        inputs=[session,register_choice],
+        outputs=[
+            register_message,my_registration_table,
+            my_events_count
+        ]
+    )
+
+    def cancel_and_refresh(user_id,event_name):
+        message,table = cancel_registration(user_id,event_name)
+        count = len(get_registrations(user_id))
+        return message,table,str(count)
+
+    cancel_btn.click(
+        cancel_and_refresh,
+        inputs=[session,cancel_choice],
+        outputs=[
+            cancel_message,my_registration_table,
+            my_events_count
+        ]
+    )
+
+    # ========================================================
+    # 21. PREDICTIONS
+    # ========================================================
+
+    prediction_btn.click(
+        registration_prediction,
+        inputs=[match,distance,rating,popularity],
+        outputs=prediction_output
+    )
+
+    attendance_btn.click(
+        attendance_prediction,
+        inputs=attendance_event,
+        outputs=attendance_output
+    )
+
+    # ========================================================
+    # 22. TEXT AND POSTER ANALYSIS
+    # ========================================================
+
+    text_btn.click(
+        analyze_text,
+        inputs=description_input,
+        outputs=text_output
+    )
+
+    poster_ocr_btn.click(
+        poster_ocr,
+        inputs=poster_file,
+        outputs=poster_text
+    )
+
+    poster_analysis_btn.click(
+        poster_analyze,
+        inputs=poster_file,
+        outputs=poster_result
+    )
+
+    # ========================================================
+    # 23. SMART NETWORKING
+    # ========================================================
+
+    network_btn.click(
+        networking,
+        inputs=session,
+        outputs=network_result
+    )
+
+    # ========================================================
+    # 24. PROFILE UPDATE
+    # ========================================================
+
+    def save_profile(user_id,name,interests,city,bio):
+        message = update_profile(
+            user_id,name,interests,city,bio
+        )
+
+        user = get_user(user_id)
+
+        if not user:
+            return message,"Guest","","",pd.DataFrame()
+
+        return (
+            message,
+            f"**{user['name']}**",
+            user["email"],
+            f"📍 {user['city']}",
+            recommend_events(user_id)
+        )
+
+    save_profile_btn.click(
+        save_profile,
+        inputs=[
+            session,profile_name,profile_interests,
+            profile_city,profile_bio
+        ],
+        outputs=[
+            profile_message,side_name,side_email,side_city,
+            recommendation_table
+        ]
+    )
+
+    # ========================================================
+    # 25. PASSWORD CHANGE
+    # ========================================================
+
+    def change_password(user_id,old_password,new_password):
+        if not user_id:
+            return "Please login first."
+
+        if len(str(new_password or "")) < 6:
+            return "New password must have at least 6 characters."
+
+        conn = db()
+        user = conn.execute(
+            "SELECT password FROM users WHERE id=?",
+            (user_id,)
+        ).fetchone()
+
+        if not user or not verify_password(
+            str(old_password or ""),user["password"]
+        ):
+            conn.close()
+            return "Current password is incorrect."
+
+        conn.execute(
+            "UPDATE users SET password=? WHERE id=?",
+            (hash_password(new_password),user_id)
+        )
+
+        conn.commit()
+        conn.close()
+
+        return "Password changed successfully."
+
+    change_password_btn.click(
+        change_password,
+        inputs=[session,old_password,new_password],
+        outputs=settings_message
+    )
+
+# ============================================================
+# 26. LAUNCH APPLICATION
+# ============================================================
+
+app.queue().launch(
+    share=True,
+    debug=True
+)
